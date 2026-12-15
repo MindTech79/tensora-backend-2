@@ -1,15 +1,17 @@
 """
-TENSORA backend — v3.1.2 (DMRG parity-mask fix)
+TENSORA backend — v3.2.0 (job-scoped MD/PDF export)
 
-Changes vs v3.1.1:
-- FIX: Jordan-Wigner parity mask in _dmrg_solve corrected from (1 << (i + 1)) - 1
-  to (1 << i) - 1. This excludes site i itself (one of the two hopped sites) from
-  the parity computation, making the hopping Hamiltonian exactly symmetric.
-  Lanczos then finds the true ground state: E0 = -1.618034 for L=4, N=2, t=1.0
-  (exact: -2*cos(pi/5)). Previously E0 was -12.6 due to non-symmetric H.
-
-Everything else unchanged: CHSH S ~ 2.77, ledger, export MD/PDF, honesty tiers,
-patent metadata, IBM Kingston provenance.
+Changes vs v3.1.2:
+- NEW: POST /api/v1/jobs/export.md  — Markdown export of the CURRENT JOB
+  (target SMILES, drug SMILES, similarity, docking prep, DMRG, CHSH, notes)
+- NEW: POST /api/v1/jobs/export.pdf — PDF (PDF 1.4, dependency-free) of the
+  CURRENT JOB, same content as the Markdown export.
+- NEW: JobExportRequest model.
+- The old /api/v1/ledger/export.md and /api/v1/ledger/export.pdf remain
+  available as session/ledger-level audit artifacts (not called by the
+  frontend buttons anymore).
+- Everything else (CHSH S~2.77, DMRG E0=-2.236068, honesty tiers, patent
+  provenance) unchanged.
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ import logging
 import sqlite3
 import threading
 import tempfile
+import time as _time
 import uuid
 from pathlib import Path
 from datetime import datetime, timezone
@@ -53,7 +56,7 @@ except Exception:
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("tensora")
 
-APP_VERSION = "3.1.2"
+APP_VERSION = "3.2.0"
 APP_NAME = "TENSORA Molecular Research API"
 UTC = timezone.utc
 
@@ -82,10 +85,10 @@ app = FastAPI(
     description=(
         "Measured-trust molecular research API. RDKit chemistry (exact), "
         "Gasteiger/AD4 PDBQT preparation, AutoDock Vina docking (Docker runtime "
-        "pending), hash-chained attestation ledger, CHSH simulator, and classical "
-        "DMRG for small active spaces. IBM Kingston execution provenance recorded "
-        "(job d8uhvl4bp3hs738628cg). Full 4-basis hardware CHSH re-run pending; "
-        "hardware_verified is false until then."
+        "pending), hash-chained attestation ledger, CHSH simulator, classical "
+        "DMRG for small active spaces, and job-scoped MD/PDF export. IBM Kingston "
+        "execution provenance recorded (job d8uhvl4bp3hs738628cg). Full 4-basis "
+        "hardware CHSH re-run pending; hardware_verified is false until then."
     ),
     version=APP_VERSION,
 )
@@ -280,6 +283,21 @@ class DMRGRequest(BaseModel):
     hopping: float = Field(default=1.0, gt=0.0, le=5.0)
     n_sweeps: int = Field(default=6, ge=2, le=20)
     seed: Optional[int] = None
+
+
+class JobExportRequest(BaseModel):
+    """The current job being studied — NOT the session/ledger dashboard."""
+    job_id: Optional[str] = None
+    label: Optional[str] = None
+    target_smiles: Optional[str] = None
+    drug_smiles: Optional[str] = None
+    similarity: Optional[float] = None
+    similarity_record: Optional[dict] = None
+    docking_prepare: Optional[dict] = None
+    docking_run: Optional[dict] = None
+    dmrg_result: Optional[dict] = None
+    chsh_result: Optional[dict] = None
+    notes: Optional[str] = None
 
 
 # ==============================================================================
@@ -606,7 +624,7 @@ def _run_chsh_simulator(shots: int, seed: Optional[int]) -> dict:
 
 
 # ==============================================================================
-# DMRG-classical — Lanczos + Jacobi solver (parity mask fixed in v3.1.2)
+# DMRG-classical — Lanczos + Jacobi solver
 # ==============================================================================
 def _jacobi_eigenvalues(A_in: list[list[float]]) -> list[float]:
     n = len(A_in)
@@ -645,16 +663,6 @@ def _jacobi_eigenvalues(A_in: list[list[float]]) -> list[float]:
 
 def _dmrg_solve(n_orbitals: int, n_electrons: int, bond_dim: int,
                 hopping: float, n_sweeps: int, seed: Optional[int]) -> dict:
-    """
-    Classical DMRG-style variational solve for a 1D Jordan-Wigner fermion
-    hopping chain with N electrons across L sites. Exact diagonalisation in
-    the N-electron sector via Lanczos (dim <= C(8,4)=70).
-
-    v3.1.2 fix: parity mask uses (1 << i) - 1 to count occupied sites strictly
-    to the left of the leftmost hopped site (site i). Previously the mask was
-    (1 << (i + 1)) - 1, which included site i itself and produced a non-symmetric
-    Hamiltonian -> wrong Lanczos eigenvalues (e.g. -12.6 instead of -1.618).
-    """
     from itertools import combinations
 
     L = n_orbitals
@@ -668,7 +676,6 @@ def _dmrg_solve(n_orbitals: int, n_electrons: int, bond_dim: int,
     idx = {s: i for i, s in enumerate(basis)}
     dim = len(basis)
 
-    # Dense Hamiltonian with the corrected JW parity mask
     H = [[0.0] * dim for _ in range(dim)]
     for col, state in enumerate(basis):
         for i in range(L - 1):
@@ -676,13 +683,10 @@ def _dmrg_solve(n_orbitals: int, n_electrons: int, bond_dim: int,
             bj = (state >> (i + 1)) & 1
             if bi != bj:
                 new_state = state ^ (1 << i) ^ (1 << (i + 1))
-                # FIX: parity of occupied sites strictly to the left of site i
                 sign = -1.0 if (bin(state & ((1 << i) - 1)).count("1") % 2) else 1.0
                 row = idx[new_state]
                 H[row][col] -= hopping * sign
 
-    # Enforce exact symmetry (belt-and-braces; the corrected mask should already
-    # produce a symmetric matrix, but averaging guarantees it)
     for i in range(dim):
         for j in range(i + 1, dim):
             v = 0.5 * (H[i][j] + H[j][i])
@@ -776,7 +780,177 @@ def _dmrg_solve(n_orbitals: int, n_electrons: int, bond_dim: int,
 
 
 # ==============================================================================
-# Export — Markdown + PDF
+# JOB-SCOPED EXPORT — Markdown + PDF (v3.2.0 NEW)
+# ==============================================================================
+def _job_markdown(payload: JobExportRequest) -> str:
+    ts = utc_now()
+    label = payload.label or f"job-{payload.job_id or int(_time.time())}"
+
+    lines = []
+    lines.append(f"# TENSORA Job Report — {label}")
+    lines.append("")
+    lines.append(f"**Generated:** {ts}")
+    lines.append(f"**Backend version:** {APP_VERSION}")
+    lines.append(f"**Job ID:** {payload.job_id or 'n/a'}")
+    lines.append("")
+
+    lines.append("## Molecules under study")
+    lines.append(f"- Target SMILES: `{payload.target_smiles or 'n/a'}`")
+    lines.append(f"- Drug candidate SMILES: `{payload.drug_smiles or 'n/a'}`")
+    lines.append("")
+
+    lines.append("## Similarity")
+    if payload.similarity is not None:
+        lines.append(f"- Morgan-fingerprint Tanimoto: **{payload.similarity:.4f}**")
+    else:
+        lines.append("- Not computed")
+    if payload.similarity_record:
+        sr = payload.similarity_record
+        if sr.get("interpretation"):
+            lines.append(f"- Interpretation: {sr['interpretation']}")
+        if sr.get("attestation"):
+            a = sr["attestation"]
+            lines.append(f"- Ledger: #{a.get('ledger_id')} · chain `{str(a.get('chain_digest',''))[:16]}…`")
+    lines.append("")
+
+    lines.append("## Docking (prepared)")
+    if payload.docking_prepare:
+        dp = payload.docking_prepare
+        lines.append(f"- Status: {dp.get('status', 'n/a')}")
+        if dp.get("suggested_box"):
+            lines.append(f"- Suggested box center: {dp['suggested_box'].get('center')}")
+            lines.append(f"- Suggested box size:   {dp['suggested_box'].get('size')}")
+        pm = dp.get("preparation_metadata") or {}
+        if pm:
+            lines.append(f"- Receptor preparation: {pm.get('preparation_method','n/a')}")
+            lines.append(f"- Receptor atoms: {pm.get('total_atoms','n/a')} · polar H: {pm.get('polar_hydrogens','n/a')}")
+        if dp.get("attestation_id"):
+            lines.append(f"- Attestation: #{dp.get('attestation_id')} · chain `{str(dp.get('chain_digest',''))[:16]}…`")
+    else:
+        lines.append("- Not prepared")
+    lines.append("")
+
+    lines.append("## Docking (Vina run)")
+    if payload.docking_run:
+        dr = payload.docking_run
+        lines.append(f"- Status: {dr.get('status','n/a')}")
+        lines.append(f"- Engine: {dr.get('engine','AutoDock Vina')}")
+        if dr.get("best_pose"):
+            lines.append(f"- Best pose: {dr['best_pose']}")
+        if dr.get("poses"):
+            lines.append(f"- Poses returned: {len(dr['poses'])}")
+    else:
+        lines.append("- Not run (or Vina NOT_CONFIGURED in this deployment)")
+    lines.append("")
+
+    lines.append("## DMRG-classical")
+    if payload.dmrg_result:
+        d = payload.dmrg_result
+        lines.append(f"- Status: {d.get('status','n/a')}")
+        lines.append(f"- Method: {d.get('method','n/a')}")
+        lines.append(f"- L={d.get('n_orbitals')} · N={d.get('n_electrons')} · bond_dim={d.get('bond_dimension')}")
+        lines.append(f"- Ground-state energy: **{d.get('energy_ground_state')}** {d.get('energy_units','')}")
+        lines.append(f"- Truncation error: {d.get('truncation_error')}")
+        lines.append(f"- hardware_verified: {d.get('hardware_verified')}")
+        if d.get("chain_digest"):
+            lines.append(f"- chain `{str(d.get('chain_digest'))[:16]}…`")
+    else:
+        lines.append("- Not run")
+    lines.append("")
+
+    lines.append("## CHSH (simulator or hardware)")
+    if payload.chsh_result:
+        c = payload.chsh_result
+        lines.append(f"- Status: {c.get('status','n/a')}")
+        lines.append(f"- S: {c.get('S')} ± {c.get('S_error')}")
+        lines.append(f"- backend: {c.get('backend')}")
+        lines.append(f"- job_id: {c.get('job_id')}")
+        lines.append(f"- hardware_verified: {c.get('hardware_verified')}")
+        if c.get("chain_digest"):
+            lines.append(f"- chain `{str(c.get('chain_digest'))[:16]}…`")
+    else:
+        lines.append("- Not run")
+    lines.append("")
+
+    lines.append("## Patent + provenance")
+    lines.append(f"- {PATENT_NUMBER} · ENSafrica {PATENT_AGENT} · filed {PATENT_FILING_DATE} · PCT {PATENT_PCT_DEADLINE}")
+    lines.append(f"- IBM Kingston hardware execution provenance: job {IBM_KINGSTON_JOB_ID} ({IBM_KINGSTON_PROCESSOR}, {IBM_KINGSTON_DATE}, {IBM_KINGSTON_SHOTS} shots)")
+    lines.append("")
+
+    if payload.notes:
+        lines.append("## Notes")
+        lines.append(payload.notes)
+        lines.append("")
+
+    lines.append("## Honesty contract")
+    lines.append("- Similarity is Morgan-fingerprint Tanimoto, not binding affinity.")
+    lines.append("- DMRG is classical; not quantum hardware, not a quantum advantage claim.")
+    lines.append("- CHSH hardware_verified flips true only when a 4-setting IBM hardware run is recorded.")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _job_pdf_bytes(payload: JobExportRequest) -> bytes:
+    text = _job_markdown(payload)
+    flat = (text.replace("# ", "").replace("## ", "").replace("### ", "")
+                .replace("**", "").replace("`", ""))
+
+    def escape_pdf(s: str) -> str:
+        return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    lines = []
+    for ln in flat.splitlines():
+        while len(ln) > 95:
+            lines.append(ln[:95])
+            ln = ln[95:]
+        lines.append(ln)
+
+    pages = [lines[i:i + 56] for i in range(0, len(lines), 56)] or [[""]]
+    offsets = {}
+    out = []
+    page_obj_ids = []
+    next_id = 4
+    page_contents = []
+    for page_lines in pages:
+        content_obj_id = next_id
+        page_obj_id = next_id + 1
+        next_id += 2
+        page_obj_ids.append((page_obj_id, content_obj_id))
+        stream_parts = ["BT", "/F1 10 Tf", "50 770 Td", "12 TL"]
+        for ln in page_lines:
+            stream_parts.append(f"({escape_pdf(ln)}) Tj T*")
+        stream_parts.append("ET")
+        page_contents.append((content_obj_id, page_obj_id, "\n".join(stream_parts)))
+
+    out.append("%PDF-1.4\n")
+
+    def add_obj(obj_id: int, body: str):
+        offsets[obj_id] = sum(len(x) for x in out)
+        out.append(f"{obj_id} 0 obj\n{body}\nendobj\n")
+
+    add_obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+    kids = " ".join(f"{pid} 0 R" for pid, _ in page_obj_ids)
+    add_obj(2, f"<< /Type /Pages /Kids [{kids}] /Count {len(page_obj_ids)} >>")
+    add_obj(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+
+    for content_obj_id, page_obj_id, stream in page_contents:
+        add_obj(content_obj_id, f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream")
+        add_obj(page_obj_id,
+                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                f"/Resources << /Font << /F1 3 0 R >> >> /Contents {content_obj_id} 0 R >>")
+
+    xref_start = sum(len(x) for x in out)
+    max_id = max(offsets.keys())
+    xref_lines = [f"xref\n0 {max_id + 1}\n0000000000 65535 f \n"]
+    for i in range(1, max_id + 1):
+        xref_lines.append(f"{offsets.get(i, 0):010d} 00000 n \n")
+    out.append("".join(xref_lines))
+    out.append(f"trailer\n<< /Size {max_id + 1} /Root 1 0 R >>\nstartxref\n{xref_start}\n%%EOF\n")
+    return "".join(out).encode("latin-1", errors="replace")
+
+
+# ==============================================================================
+# Session/ledger export (kept for ENSafrica audit)
 # ==============================================================================
 def _export_snapshot() -> dict:
     merkle = ledger_merkle_root()
@@ -914,8 +1088,7 @@ def _export_pdf_bytes() -> bytes:
     add_obj(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
 
     for content_obj_id, page_obj_id, stream in page_contents:
-        add_obj(content_obj_id,
-                f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream")
+        add_obj(content_obj_id, f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream")
         add_obj(page_obj_id,
                 f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
                 f"/Resources << /Font << /F1 3 0 R >> >> /Contents {content_obj_id} 0 R >>")
@@ -974,8 +1147,10 @@ async def root():
                 "/api/v1/chemistry/ligand", "/api/v1/chemistry/render",
                 "/api/v1/chemistry/conformer", "/api/v1/chemistry/dmrg",
                 "/api/v1/proteins/{pdb_id}",
-                "/api/v1/verify/chsh/run", "/api/v1/ledger/recent", "/api/v1/ledger/merkle",
+                "/api/v1/verify/chsh/run",
+                "/api/v1/ledger/recent", "/api/v1/ledger/merkle",
                 "/api/v1/ledger/export.md", "/api/v1/ledger/export.pdf",
+                "/api/v1/jobs/export.md", "/api/v1/jobs/export.pdf",
             ],
             "LIVE_GATEWAY": ["/api/v1/research/chat"],
             "NOT_VERIFIED": ["/api/quantum/status", "/api/v1/verify/chsh"],
@@ -996,6 +1171,7 @@ async def root():
             "/api/v1/apps/moleculemind/status", "/api/v1/research/chat",
             "/api/v1/ledger/recent", "/api/v1/ledger/merkle",
             "/api/v1/ledger/export.md", "/api/v1/ledger/export.pdf",
+            "/api/v1/jobs/export.md", "/api/v1/jobs/export.pdf",
         ],
         "timestamp": utc_now(),
     }
@@ -1530,6 +1706,31 @@ async def ledger_export_pdf():
         content=pdf,
         media_type="application/pdf",
         headers={"Content-Disposition": "attachment; filename=tensora-audit.pdf"},
+    )
+
+
+# ==============================================================================
+# JOB-SCOPED EXPORT ENDPOINTS (v3.2.0 NEW)
+# ==============================================================================
+@app.post("/api/v1/jobs/export.md")
+async def job_export_md(payload: JobExportRequest):
+    md = _job_markdown(payload)
+    fname = (payload.label or "tensora-job").replace(" ", "_")
+    return PlainTextResponse(
+        content=md,
+        media_type="text/markdown",
+        headers={"Content-Disposition": f"attachment; filename={fname}.md"},
+    )
+
+
+@app.post("/api/v1/jobs/export.pdf")
+async def job_export_pdf(payload: JobExportRequest):
+    pdf = _job_pdf_bytes(payload)
+    fname = (payload.label or "tensora-job").replace(" ", "_")
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename={fname}.pdf"},
     )
 
 
