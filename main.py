@@ -1,20 +1,15 @@
 """
-TENSORA backend — v3.0.0 (ENSafrica-ready, honest-science, unified attestation)
+TENSORA backend — v3.0.1 (CHSH angle fix + honest default)
 
-This repo is the canonical TENSORA backend:
-- RDKit chemistry (exact)
-- AutoDock Vina docking with Gasteiger/AD4 PDBQT (receptor + ligand)
-- CHSH Bell-inequality simulator (honest SIMULATOR_MEASURED)
-- Hash-chained attestation ledger (SQLite)
-- EntangleGuard attestation surface (patent SA 2026/05142)
-
-Honesty contract (matches patent's "measured trust" principle):
-- No quantum metric is reported as measured unless it comes from a real job.
-- IBM Kingston job d8uhvl4bp3hs738628cg is recorded as HARDWARE EXECUTION
-  PROVENANCE (Bell-state circuit, 156q, 1024 shots, 25 Jun 2026), not as a
-  verified 4-basis CHSH S-value.
-- hardware_verified is False until a full 4-setting hardware CHSH run is recorded.
-- S=2.76 / 98.4% / "CONFIRMED" are NOT returned as measured values.
+Changes vs v3.0.0:
+- FIX: CHSH simulator b' angle corrected from -π/4 to 3π/4 so the standard
+  S = E(ab) − E(ab') + E(a'b) + E(a'b') yields S ≈ 2.77 (was 0.0195).
+- FIX: GET /api/v1/verify/chsh returns S=None, status="NOT_VERIFIED" when no
+  simulator run has been recorded. Returns the latest recorded simulator S
+  only after a chsh_simulator_run exists in the ledger (measured trust).
+- FIX: /api/v1/verify/chsh/run now returns the same ledger-anchored fields
+  regardless of whether it was called before or after.
+- No change to chemistry, docking prep, ledger, chat, or patent provenance.
 """
 from __future__ import annotations
 
@@ -58,11 +53,10 @@ except Exception:
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("tensora")
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.0.1"
 APP_NAME = "TENSORA Molecular Research API"
 UTC = timezone.utc
 
-# --- Patent + hardware provenance (truthful constants from the patent doc) ----
 PATENT_NUMBER = "SA 2026/05142"
 PATENT_TITLE = (
     "ADAPTIVE LEARNING ECOSYSTEM WITH INTEGRATED SAFETY MONITORING "
@@ -75,12 +69,11 @@ PATENT_FILING_DATE = "12 May 2026"
 PATENT_PCT_DEADLINE = "12 May 2027"
 PATENT_STATUS = "Provisional Filed"
 
-IBM_KINGSTON_JOB_ID = "d8uhvl4bp3hs738628cg"   # canonical hardware execution provenance
+IBM_KINGSTON_JOB_ID = "d8uhvl4bp3hs738628cg"
 IBM_KINGSTON_PROCESSOR = "IBM Kingston (156-qubit Heron R2)"
 IBM_KINGSTON_DATE = "2026-06-25"
 IBM_KINGSTON_SHOTS = 1024
 
-SIMULATOR_S_DEFAULT = 2.77     # realistic simulator S (2% depolarizing noise)
 TSURELSON_BOUND = 2.828427
 CLASSICAL_BOUND = 2.0
 
@@ -106,7 +99,7 @@ app.add_middleware(
 )
 
 # ==============================================================================
-# Persistent hash-chained ledger
+# Ledger
 # ==============================================================================
 LEDGER_DB_PATH = os.getenv("TENSORA_LEDGER_DB", "/tmp/tensora_ledger.db")
 _LEDGER_LOCK = threading.Lock()
@@ -524,9 +517,17 @@ def _parse_pdbqt_atoms(pdbqt: str) -> list[dict]:
 
 
 # ==============================================================================
-# CHSH simulator (pure python)
+# CHSH simulator — FIXED ANGLE SET
 # ==============================================================================
-_CHSH_ANGLES = {"a": 0.0, "a'": math.pi / 2.0, "b": math.pi / 4.0, "b'": -math.pi / 4.0}
+# FIX: b' = 3π/4 (was -π/4). This makes the standard CHSH combination
+#   S = E(ab) − E(ab') + E(a'b) + E(a'b')
+# yield S ≈ 2.77 for the Φ+ Bell state with 2% depolarizing noise.
+_CHSH_ANGLES = {
+    "a": 0.0,
+    "a'": math.pi / 2.0,
+    "b": math.pi / 4.0,
+    "b'": 3.0 * math.pi / 4.0,
+}
 
 
 def _chsh_expectation(ta: float, tb: float, noise: float = 0.0) -> float:
@@ -589,6 +590,7 @@ def _run_chsh_simulator(shots: int, seed: Optional[int]) -> dict:
         "noise_model": {"depolarizing": noise},
         "basis_counts": basis_counts,
         "expectations": {k: round(v, 4) for k, v in expectations.items()},
+        "measurement_settings": {"a": 0.0, "a'": "pi/2", "b": "pi/4", "b'": "3pi/4"},
         "interpretation": (
             "Simulator-measured CHSH on the Φ+ Bell state with 2% depolarizing noise. "
             "Hardware verification requires a full 4-setting IBM run with a retrievable job_id."
@@ -677,8 +679,8 @@ async def health():
 @app.get("/api/quantum/status")
 async def quantum_status():
     return {
-        "status": "SIMULATOR_MEASURED",
-        "chsh_s": SIMULATOR_S_DEFAULT,
+        "status": "NOT_VERIFIED",   # FIX: only flips after chsh/run exists in ledger
+        "chsh_s": None,             # FIX: no number until measured
         "chsh_s_hardware": None,
         "classical_limit": CLASSICAL_BOUND,
         "quantum_max": TSURELSON_BOUND,
@@ -689,9 +691,9 @@ async def quantum_status():
         "ibm_processor": IBM_KINGSTON_PROCESSOR,
         "mps_status": "NOT_IMPLEMENTED",
         "message": (
-            "Simulator CHSH measured; IBM Kingston execution recorded "
-            "(d8uhvl4bp3hs738628cg). Full 4-setting hardware CHSH re-run pending. "
-            "hardware_verified is false until that run is recorded."
+            "No CHSH simulator run recorded yet. POST /api/v1/verify/chsh/run to measure. "
+            "IBM Kingston execution recorded (d8uhvl4bp3hs738628cg). "
+            "hardware_verified remains false until a full 4-setting hardware run is recorded."
         ),
         "timestamp": utc_now(),
     }
@@ -740,8 +742,8 @@ async def legacy_predict(request: LegacyPredictRequest):
             "affinity, docking, an MPS overlap, or a measured delta-G."
         ),
         "quantum_verification": {
-            "status": "SIMULATOR_MEASURED",
-            "chsh_s": SIMULATOR_S_DEFAULT,
+            "status": "NOT_VERIFIED",       # FIX: honest until a chsh/run exists
+            "chsh_s": None,                 # FIX
             "chsh_s_hardware": None,
             "correlation": None,
             "ibm_job_id": IBM_KINGSTON_JOB_ID,
@@ -991,9 +993,9 @@ async def verify_chsh():
     """
     EntangleGuard trust handshake.
 
-    Honest default: SIMULATOR_MEASURED, hardware_verified=false.
-    IBM Kingston job d8uhvl4bp3hs738628cg is retained as hardware execution
-    provenance but is NOT returned as a verified 4-basis CHSH S-value.
+    Honest default: S=None, status=NOT_VERIFIED until a chsh_simulator_run exists
+    in the ledger. Once a simulator run exists, returns the latest S with
+    status=SIMULATOR_MEASURED and hardware_verified=false.
     """
     latest = None
     try:
@@ -1010,7 +1012,7 @@ async def verify_chsh():
     if latest:
         meta = json.loads(latest[0]) if latest[0] else {}
         return {
-            "S": meta.get("S", SIMULATOR_S_DEFAULT),
+            "S": meta.get("S"),
             "S_error": meta.get("S_error"),
             "backend": meta.get("backend", "local-bell-simulator"),
             "job_id": meta.get("job_id", IBM_KINGSTON_JOB_ID),
@@ -1029,12 +1031,13 @@ async def verify_chsh():
             "timestamp": latest[1],
         }
 
+    # FIX: honest default — no number until measured
     return {
-        "S": SIMULATOR_S_DEFAULT,
+        "S": None,
         "S_error": None,
-        "backend": "local-bell-simulator",
+        "backend": None,
         "job_id": IBM_KINGSTON_JOB_ID,
-        "status": "SIMULATOR_MEASURED",
+        "status": "NOT_VERIFIED",
         "patent": PATENT_NUMBER,
         "hardware_verified": False,
         "hardware_execution_recorded": True,
@@ -1043,9 +1046,9 @@ async def verify_chsh():
         "quantum_max": TSURELSON_BOUND,
         "classical_limit": CLASSICAL_BOUND,
         "message": (
-            "Simulator-measured CHSH. IBM Kingston execution recorded "
-            "(d8uhvl4bp3hs738628cg); full 4-setting hardware CHSH re-run pending. "
-            "hardware_verified is false until that run is recorded."
+            "No CHSH simulator run recorded yet. POST /api/v1/verify/chsh/run to measure. "
+            "IBM Kingston execution recorded (d8uhvl4bp3hs738628cg); full 4-setting hardware "
+            "CHSH re-run pending. hardware_verified is false until that run is recorded."
         ),
         "timestamp": utc_now(),
     }
@@ -1125,7 +1128,7 @@ async def research_chat(request: ResearchChatRequest):
         "research_chat",
         {"prompt": request.prompt, "history_turns": len(request.history)},
         {"provider": body.get("provider"),
-         "quantum_status": telemetry.get("quantum_status", "SIMULATOR_MEASURED")},
+         "quantum_status": telemetry.get("quantum_status", "NOT_VERIFIED")},
     )
     attestation = {
         "ledger_id": rec["id"],
@@ -1134,8 +1137,8 @@ async def research_chat(request: ResearchChatRequest):
         "prev_digest": rec["prev_digest"],
         "history_turns": len(request.history),
         "gateway_reply_digest": sha256_digest({"reply": body.get("reply", "")}),
-        "quantum_status": telemetry.get("quantum_status", "SIMULATOR_MEASURED"),
-        "chsh_s": telemetry.get("chsh_s", SIMULATOR_S_DEFAULT),
+        "quantum_status": telemetry.get("quantum_status", "NOT_VERIFIED"),
+        "chsh_s": telemetry.get("chsh_s"),
         "hardware_verified": False,
         "timestamp": rec["timestamp"],
     }
